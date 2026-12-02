@@ -8,16 +8,12 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.appcompat.app.AppCompatActivity
 import cn.pedant.SweetAlert.SweetAlertDialog
+import com.example.appiot.ApiClient
 import com.example.appiot.R
-import org.json.JSONArray
 
 class RecoverPasswordActivity : AppCompatActivity() {
 
-    companion object {
-        private const val SIMULATED_CODE = "12345"
-        private const val PREFERENCES_NAME = "SYNTRA_USERS"
-        private const val USERS_KEY = "users"
-    }
+    private lateinit var apiClient: ApiClient
 
     private lateinit var email: EditText
     private lateinit var recoveryCode: EditText
@@ -28,11 +24,18 @@ class RecoverPasswordActivity : AppCompatActivity() {
     private lateinit var codeStep: LinearLayout
     private lateinit var passwordStep: LinearLayout
 
+    private lateinit var btnSendCode: Button
+    private lateinit var btnVerifyCode: Button
+    private lateinit var btnChangePassword: Button
+
     private var verifiedEmail = ""
+    private var verifiedCode = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_recover_password)
+
+        apiClient = ApiClient.getInstance(this)
 
         email = findViewById(R.id.etRecoveryEmail)
         recoveryCode = findViewById(R.id.etRecoveryCode)
@@ -43,21 +46,21 @@ class RecoverPasswordActivity : AppCompatActivity() {
         codeStep = findViewById(R.id.layoutCodeStep)
         passwordStep = findViewById(R.id.layoutPasswordStep)
 
-        val btnSendCode = findViewById<Button>(R.id.btnSendCode)
-        val btnVerifyCode = findViewById<Button>(R.id.btnVerifyCode)
-        val btnChangePassword = findViewById<Button>(R.id.btnChangePassword)
+        btnSendCode = findViewById(R.id.btnSendCode)
+        btnVerifyCode = findViewById(R.id.btnVerifyCode)
+        btnChangePassword = findViewById(R.id.btnChangePassword)
 
-        // Etapa 1: verificar correo y generar código
+        // Etapa 1: verificar correo y enviar código por correo desde AWS
         btnSendCode.setOnClickListener {
             verifyEmail()
         }
 
-        // Etapa 2: validar código
+        // Etapa 2: validar código en servidor
         btnVerifyCode.setOnClickListener {
             verifyCode()
         }
 
-        // Etapa 3: cambiar contraseña
+        // Etapa 3: cambiar contraseña y desbloquear cuenta en servidor
         btnChangePassword.setOnClickListener {
             changePassword()
         }
@@ -83,29 +86,59 @@ class RecoverPasswordActivity : AppCompatActivity() {
                 )
             }
 
-            !userExists(emailText) -> {
+            !apiClient.tieneConexionRed() -> {
                 showAlert(
-                    SweetAlertDialog.ERROR_TYPE,
-                    "Usuario no encontrado",
-                    "No existe una cuenta registrada con ese correo."
+                    SweetAlertDialog.WARNING_TYPE,
+                    "Sin conexión",
+                    "Se requiere conexión a internet para enviar el código de recuperación."
                 )
             }
 
             else -> {
-                verifiedEmail = emailText
+                btnSendCode.isEnabled = false
+                val progress = SweetAlertDialog(this, SweetAlertDialog.PROGRESS_TYPE).apply {
+                    titleText = "Enviando código..."
+                    setCancelable(false)
+                    show()
+                }
 
-                SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
-                    .setTitleText("Código generado")
-                    .setContentText(
-                        "Tu código de recuperación es: $SIMULATED_CODE"
-                    )
-                    .setConfirmText("Continuar")
-                    .setConfirmClickListener {
-                        it.dismiss()
-                        emailStep.visibility = View.GONE
-                        codeStep.visibility = View.VISIBLE
+                apiClient.postForm(
+                    endpoint = "recuperar_solicitar.php",
+                    params = mapOf("email" to emailText),
+                    onSuccess = { json ->
+                        progress.dismissWithAnimation()
+                        btnSendCode.isEnabled = true
+
+                        val ok = json.optBoolean("ok", false)
+                        val mensaje = json.optString("mensaje", "Respuesta del servidor.")
+
+                        if (!ok) {
+                            showAlert(SweetAlertDialog.ERROR_TYPE, "Error", mensaje)
+                            return@postForm
+                        }
+
+                        verifiedEmail = emailText
+                        SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
+                            .setTitleText("Código enviado")
+                            .setContentText(mensaje)
+                            .setConfirmText("Continuar")
+                            .setConfirmClickListener {
+                                it.dismissWithAnimation()
+                                emailStep.visibility = View.GONE
+                                codeStep.visibility = View.VISIBLE
+                            }
+                            .show()
+                    },
+                    onError = { errorMsg ->
+                        progress.dismissWithAnimation()
+                        btnSendCode.isEnabled = true
+                        showAlert(
+                            SweetAlertDialog.ERROR_TYPE,
+                            "Error de conexión",
+                            "No se pudo solicitar el código: $errorMsg"
+                        )
                     }
-                    .show()
+                )
             }
         }
     }
@@ -122,22 +155,68 @@ class RecoverPasswordActivity : AppCompatActivity() {
             return
         }
 
-        if (enteredCode.length != 5 || enteredCode != SIMULATED_CODE) {
+        if (enteredCode.length != 6) {
             showAlert(
                 SweetAlertDialog.ERROR_TYPE,
                 "Código incorrecto",
-                "El código ingresado no es válido."
+                "El código debe tener 6 dígitos."
             )
             return
         }
 
-        codeStep.visibility = View.GONE
-        passwordStep.visibility = View.VISIBLE
+        if (!apiClient.tieneConexionRed()) {
+            showAlert(
+                SweetAlertDialog.WARNING_TYPE,
+                "Sin conexión",
+                "Se requiere conexión a internet para verificar el código."
+            )
+            return
+        }
 
-        showAlert(
-            SweetAlertDialog.SUCCESS_TYPE,
-            "Código verificado",
-            "Ahora puedes crear tu nueva contraseña."
+        btnVerifyCode.isEnabled = false
+        val progress = SweetAlertDialog(this, SweetAlertDialog.PROGRESS_TYPE).apply {
+            titleText = "Verificando código..."
+            setCancelable(false)
+            show()
+        }
+
+        apiClient.postForm(
+            endpoint = "recuperar_verificar.php",
+            params = mapOf(
+                "email" to verifiedEmail,
+                "codigo" to enteredCode
+            ),
+            onSuccess = { json ->
+                progress.dismissWithAnimation()
+                btnVerifyCode.isEnabled = true
+
+                val ok = json.optBoolean("ok", false)
+                val mensaje = json.optString("mensaje", "Respuesta del servidor.")
+
+                if (!ok) {
+                    showAlert(SweetAlertDialog.ERROR_TYPE, "Código no válido", mensaje)
+                    return@postForm
+                }
+
+                verifiedCode = enteredCode
+                codeStep.visibility = View.GONE
+                passwordStep.visibility = View.VISIBLE
+
+                showAlert(
+                    SweetAlertDialog.SUCCESS_TYPE,
+                    "Código verificado",
+                    mensaje
+                )
+            },
+            onError = { errorMsg ->
+                progress.dismissWithAnimation()
+                btnVerifyCode.isEnabled = true
+                showAlert(
+                    SweetAlertDialog.ERROR_TYPE,
+                    "Error de conexión",
+                    "No se pudo verificar el código: $errorMsg"
+                )
+            }
         )
     }
 
@@ -162,8 +241,61 @@ class RecoverPasswordActivity : AppCompatActivity() {
                 )
             }
 
+            !apiClient.tieneConexionRed() -> {
+                showAlert(
+                    SweetAlertDialog.WARNING_TYPE,
+                    "Sin conexión",
+                    "Se requiere conexión a internet para actualizar la contraseña."
+                )
+            }
+
             else -> {
-                updateUserPassword(passwordText)
+                btnChangePassword.isEnabled = false
+                val progress = SweetAlertDialog(this, SweetAlertDialog.PROGRESS_TYPE).apply {
+                    titleText = "Actualizando contraseña..."
+                    setCancelable(false)
+                    show()
+                }
+
+                apiClient.postForm(
+                    endpoint = "recuperar_cambiar.php",
+                    params = mapOf(
+                        "email" to verifiedEmail,
+                        "codigo" to verifiedCode,
+                        "nueva_clave" to passwordText
+                    ),
+                    onSuccess = { json ->
+                        progress.dismissWithAnimation()
+                        btnChangePassword.isEnabled = true
+
+                        val ok = json.optBoolean("ok", false)
+                        val mensaje = json.optString("mensaje", "Respuesta del servidor.")
+
+                        if (!ok) {
+                            showAlert(SweetAlertDialog.ERROR_TYPE, "Error al actualizar", mensaje)
+                            return@postForm
+                        }
+
+                        SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
+                            .setTitleText("Contraseña actualizada")
+                            .setContentText(mensaje)
+                            .setConfirmText("Volver al Login")
+                            .setConfirmClickListener {
+                                it.dismissWithAnimation()
+                                finish()
+                            }
+                            .show()
+                    },
+                    onError = { errorMsg ->
+                        progress.dismissWithAnimation()
+                        btnChangePassword.isEnabled = true
+                        showAlert(
+                            SweetAlertDialog.ERROR_TYPE,
+                            "Error de conexión",
+                            "No se pudo cambiar la contraseña: $errorMsg"
+                        )
+                    }
+                )
             }
         }
     }
@@ -174,70 +306,6 @@ class RecoverPasswordActivity : AppCompatActivity() {
                 password.any { it.isLowerCase() } &&
                 password.any { it.isDigit() } &&
                 password.any { !it.isLetterOrDigit() }
-    }
-
-    private fun userExists(email: String): Boolean {
-        val users = getUsers()
-
-        for (i in 0 until users.length()) {
-            val user = users.getJSONObject(i)
-
-            if (user.optString("email").equals(email, true)) {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    private fun updateUserPassword(password: String) {
-        val users = getUsers()
-        var userUpdated = false
-
-        for (i in 0 until users.length()) {
-            val user = users.getJSONObject(i)
-
-            if (user.optString("email").equals(verifiedEmail, true)) {
-                user.put("password", password)
-                userUpdated = true
-                break
-            }
-        }
-
-        if (!userUpdated) {
-            showAlert(
-                SweetAlertDialog.ERROR_TYPE,
-                "Error",
-                "No se encontró la cuenta para actualizar."
-            )
-            return
-        }
-
-        getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
-            .edit()
-            .putString(USERS_KEY, users.toString())
-            .apply()
-
-        SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
-            .setTitleText("Contraseña actualizada")
-            .setContentText("Ya puedes ingresar a SYNTRA con tu nueva contraseña.")
-            .setConfirmText("Volver al Login")
-            .setConfirmClickListener {
-                it.dismiss()
-                finish()
-            }
-            .show()
-    }
-
-    private fun getUsers(): JSONArray {
-        val preferences = getSharedPreferences(
-            PREFERENCES_NAME,
-            MODE_PRIVATE
-        )
-
-        return JSONArray(
-            preferences.getString(USERS_KEY, "[]")
-        )
     }
 
     private fun showAlert(type: Int, title: String, message: String) {

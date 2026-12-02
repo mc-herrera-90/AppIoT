@@ -9,13 +9,20 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
-import com.example.appiot.R
 import cn.pedant.SweetAlert.SweetAlertDialog
+import com.example.appiot.ApiClient
+import com.example.appiot.R
+import com.example.appiot.SyntraDbHelper
+import com.example.appiot.UsuarioLocal
+import org.json.JSONObject
 
 class RegisterActivity : AppCompatActivity() {
 
     private var currentStep = 1
     private var isFromCrud = false
+
+    private lateinit var dbHelper: SyntraDbHelper
+    private lateinit var apiClient: ApiClient
 
     private lateinit var layoutStep1: LinearLayout
     private lateinit var layoutStep2: LinearLayout
@@ -35,6 +42,9 @@ class RegisterActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_register)
 
+        dbHelper = SyntraDbHelper(this)
+        apiClient = ApiClient.getInstance(this)
+
         layoutStep1 = findViewById(R.id.layoutStep1)
         layoutStep2 = findViewById(R.id.layoutStep2)
         layoutStep3 = findViewById(R.id.layoutStep3)
@@ -49,7 +59,7 @@ class RegisterActivity : AppCompatActivity() {
         btnRegisterAction = findViewById(R.id.btnRegisterAction)
         tvBackToLogin = findViewById(R.id.tvBackToLogin)
 
-        val letterFilter = android.text.InputFilter { source, start, end, dest, dstart, dend ->
+        val letterFilter = android.text.InputFilter { source, start, end, _, _, _ ->
             for (i in start until end) {
                 val char = source[i]
                 if (!Character.isLetter(char) && !Character.isSpaceChar(char)) {
@@ -154,40 +164,116 @@ class RegisterActivity : AppCompatActivity() {
                     return
                 }
 
-                val sharedPreferences = getSharedPreferences("SYNTRA_USERS", MODE_PRIVATE)
-                val usersJsonString = sharedPreferences.getString("users", "[]")
-                val usersArray = org.json.JSONArray(usersJsonString)
+                registrarUsuarioEnServidor(
+                    nombre = formatName(etFirstName.text.toString()),
+                    apellido = formatName(etLastName.text.toString()),
+                    email = etRegisterEmail.text.toString().trim().lowercase(),
+                    clave = pass
+                )
+            }
+        }
+    }
 
-                val newUser = org.json.JSONObject()
-                newUser.put("firstName", formatName(etFirstName.text.toString()))
-                newUser.put("lastName", formatName(etLastName.text.toString()))
-                newUser.put("email", etRegisterEmail.text.toString().trim().lowercase())
-                newUser.put("password", pass)
+    private fun registrarUsuarioEnServidor(
+        nombre: String,
+        apellido: String,
+        email: String,
+        clave: String
+    ) {
+        if (!apiClient.tieneConexionRed()) {
+            if (!isFromCrud) {
+                showAlert(
+                    SweetAlertDialog.WARNING_TYPE,
+                    "Sin conexión a internet",
+                    "El registro de nuevas cuentas requiere conexión con el servidor."
+                )
+                return
+            }
 
-                usersArray.put(newUser)
+            guardarUsuarioCrudSinConexion(
+                nombre = nombre,
+                apellido = apellido,
+                email = email,
+                clave = clave
+            )
+            return
+        }
 
-                val editor = sharedPreferences.edit()
-                editor.putString("users", usersArray.toString())
-                editor.apply()
+        btnRegisterAction.isEnabled = false
+        val progressDialog = SweetAlertDialog(this, SweetAlertDialog.PROGRESS_TYPE).apply {
+            titleText = "Registrando..."
+            setCancelable(false)
+            show()
+        }
 
-                val successDialog = SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
-                successDialog.titleText = if (isFromCrud) "Usuario registrado" else "¡Cuenta creada!"
-                successDialog.contentText = if (isFromCrud) "El usuario se ha añadido a la base de datos." else "Tu registro se completó con éxito."
-                successDialog.setCancelable(false)
-                successDialog.setConfirmText("Aceptar")
-                successDialog.setConfirmClickListener {
-                    it.dismissWithAnimation()
-                    if (isFromCrud) {
-                        finish()
-                    } else {
-                        val intent = Intent(this, LoginActivity::class.java)
-                        startActivity(intent)
-                        finish()
+        val params = mapOf(
+            "nombre" to nombre,
+            "apellido" to apellido,
+            "email" to email,
+            "clave" to clave
+        )
+
+        apiClient.postForm(
+            endpoint = "registro.php",
+            params = params,
+            onSuccess = { json ->
+                progressDialog.dismissWithAnimation()
+                btnRegisterAction.isEnabled = true
+
+                val ok = json.optBoolean("ok", false)
+                val mensaje = json.optString(
+                    "mensaje",
+                    if (ok) "Usuario registrado correctamente." else "No se pudo completar el registro."
+                )
+
+                if (!ok) {
+                    showAlert(SweetAlertDialog.ERROR_TYPE, "Error de registro", mensaje)
+                    return@postForm
+                }
+
+                val idCreado = json.optInt("id", 0)
+                if (idCreado > 0) {
+                    dbHelper.reemplazarUsuariosRemotos(
+                        dbHelper.obtenerUsuariosLocales() + UsuarioLocal(
+                            id = idCreado,
+                            nombre = nombre,
+                            apellido = apellido,
+                            email = email,
+                            estado = "ACTIVO",
+                            sincronizado = true
+                        ),
+                        respetarPendientes = true
+                    )
+                }
+
+                val successDialog = SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE).apply {
+                    titleText = if (isFromCrud) "Usuario registrado" else "¡Cuenta creada!"
+                    contentText = mensaje
+                    setCancelable(false)
+                    confirmText = "Aceptar"
+                    setConfirmClickListener { sDialog ->
+                        sDialog.dismissWithAnimation()
+                        if (isFromCrud) {
+                            finish()
+                        } else {
+                            val intent = Intent(this@RegisterActivity, LoginActivity::class.java)
+                            startActivity(intent)
+                            finish()
+                        }
                     }
                 }
                 successDialog.show()
+            },
+            onError = { errorMsg ->
+                progressDialog.dismissWithAnimation()
+                btnRegisterAction.isEnabled = true
+                showAlert(
+                    SweetAlertDialog.ERROR_TYPE,
+                    "Error de conexión",
+                    "No se pudo comunicar con el servidor: $errorMsg"
+                )
             }
-        }
+        )
     }
 
     private fun showAlert(type: Int, title: String, message: String) {
@@ -220,5 +306,61 @@ class RegisterActivity : AppCompatActivity() {
             val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
             imm.hideSoftInputFromWindow(view.windowToken, 0)
         }
+    }
+
+    private fun guardarUsuarioCrudSinConexion(
+        nombre: String,
+        apellido: String,
+        email: String,
+        clave: String
+    ) {
+        val localesActuales = dbHelper.obtenerUsuariosLocales()
+        val existente = localesActuales.firstOrNull { it.email.equals(email, ignoreCase = true) }
+        if (existente != null) {
+            showAlert(
+                SweetAlertDialog.WARNING_TYPE,
+                "Correo ya registrado",
+                "Ya existe un usuario con ese correo."
+            )
+            return
+        }
+
+        val minId = localesActuales.minOfOrNull { it.id } ?: 0
+        val idTemporal = if (minId < 0) minId - 1 else -1
+
+        val nuevoUsuarioLocal = UsuarioLocal(
+            id = idTemporal,
+            nombre = nombre,
+            apellido = apellido,
+            email = email,
+            estado = "ACTIVO",
+            sincronizado = false
+        )
+
+        dbHelper.reemplazarUsuariosRemotos(
+            localesActuales + nuevoUsuarioLocal,
+            respetarPendientes = true
+        )
+
+        val payloadJson = JSONObject().apply {
+            put("nombre", nombre)
+            put("apellido", apellido)
+            put("email", email)
+            put("clave", clave)
+        }.toString()
+
+        dbHelper.encolarOperacion("INSERT", idTemporal, payloadJson)
+
+        val dialog = SweetAlertDialog(this, SweetAlertDialog.WARNING_TYPE).apply {
+            titleText = "Guardado sin conexión"
+            contentText = "El usuario quedó guardado en SQLite y se sincronizará con el servidor al volver la conexión."
+            setCancelable(false)
+            confirmText = "Aceptar"
+            setConfirmClickListener { sDialog ->
+                sDialog.dismissWithAnimation()
+                finish()
+            }
+        }
+        dialog.show()
     }
 }

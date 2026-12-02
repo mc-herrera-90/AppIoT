@@ -5,34 +5,46 @@ import android.util.Patterns
 import android.widget.Button
 import android.widget.EditText
 import androidx.appcompat.app.AppCompatActivity
-import com.example.appiot.R
 import cn.pedant.SweetAlert.SweetAlertDialog
-import org.json.JSONArray
+import com.example.appiot.ApiClient
+import com.example.appiot.R
+import com.example.appiot.SyntraDbHelper
+import com.example.appiot.UsuarioLocal
+import org.json.JSONObject
 
 class UserEditActivity : AppCompatActivity() {
 
-    private val preferencesName = "SYNTRA_USERS"
-    private val usersKey = "users"
+    private lateinit var dbHelper: SyntraDbHelper
+    private lateinit var apiClient: ApiClient
 
     private lateinit var firstName: EditText
     private lateinit var lastName: EditText
     private lateinit var email: EditText
+    private lateinit var btnSave: Button
+    private lateinit var btnDelete: Button
 
+    private var userId: Int = 0
     private var originalEmail = ""
     private var originalFirstName = ""
     private var originalLastName = ""
     private var originalEmailInput = ""
+    private var originalEstado = "ACTIVO"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_user_edit)
 
+        dbHelper = SyntraDbHelper(this)
+        apiClient = ApiClient.getInstance(this)
+
         firstName = findViewById(R.id.etEditFirstName)
         lastName = findViewById(R.id.etEditLastName)
         email = findViewById(R.id.etEditEmail)
+        btnSave = findViewById(R.id.btnSaveChanges)
+        btnDelete = findViewById(R.id.btnDeleteUser)
 
         // Filtro para bloquear números y caracteres especiales
-        val letterFilter = android.text.InputFilter { source, start, end, dest, dstart, dend ->
+        val letterFilter = android.text.InputFilter { source, start, end, _, _, _ ->
             for (i in start until end) {
                 val char = source[i]
                 if (!Character.isLetter(char) && !Character.isSpaceChar(char)) {
@@ -45,17 +57,15 @@ class UserEditActivity : AppCompatActivity() {
         firstName.filters = arrayOf(letterFilter)
         lastName.filters = arrayOf(letterFilter)
 
-        val btnSave = findViewById<Button>(R.id.btnSaveChanges)
-        val btnDelete = findViewById<Button>(R.id.btnDeleteUser)
-
+        userId = intent.getIntExtra("user_id", 0)
         originalEmail = intent.getStringExtra("user_email") ?: ""
 
-        if (originalEmail.isBlank() || !loadUser()) {
+        if (!loadUser()) {
             SweetAlertDialog(this, SweetAlertDialog.ERROR_TYPE)
                 .setTitleText("Usuario no encontrado")
                 .setContentText("No fue posible cargar los datos del usuario.")
                 .setConfirmClickListener {
-                    it.dismiss()
+                    it.dismissWithAnimation()
                     finish()
                 }
                 .show()
@@ -72,23 +82,23 @@ class UserEditActivity : AppCompatActivity() {
     }
 
     private fun loadUser(): Boolean {
-        val users = getUsers()
+        val locales = dbHelper.obtenerUsuariosLocales()
+        val encontrado = locales.firstOrNull {
+            (userId > 0 && it.id == userId) ||
+                    (originalEmail.isNotBlank() && it.email.equals(originalEmail, ignoreCase = true))
+        } ?: return false
 
-        for (i in 0 until users.length()) {
-            val user = users.getJSONObject(i)
+        userId = encontrado.id
+        originalFirstName = encontrado.nombre
+        originalLastName = encontrado.apellido
+        originalEmailInput = encontrado.email
+        originalEmail = encontrado.email
+        originalEstado = encontrado.estado
 
-            if (user.optString("email").equals(originalEmail, true)) {
-                originalFirstName = user.optString("firstName")
-                originalLastName = user.optString("lastName")
-                originalEmailInput = user.optString("email")
-
-                firstName.setText(originalFirstName)
-                lastName.setText(originalLastName)
-                email.setText(originalEmailInput)
-                return true
-            }
-        }
-        return false
+        firstName.setText(originalFirstName)
+        lastName.setText(originalLastName)
+        email.setText(originalEmailInput)
+        return true
     }
 
     // Función para normalizar nombres
@@ -144,31 +154,113 @@ class UserEditActivity : AppCompatActivity() {
             }
 
             else -> {
-                val users = getUsers()
+                actualizarEnServidorOSqlite(name, surname, newEmail)
+            }
+        }
+    }
 
-                for (i in 0 until users.length()) {
-                    val user = users.getJSONObject(i)
+    private fun actualizarEnServidorOSqlite(name: String, surname: String, newEmail: String) {
+        if (!apiClient.tieneConexionRed()) {
+            guardarCambioLocalPendiente(name, surname, newEmail)
+            return
+        }
 
-                    if (user.optString("email").equals(originalEmail, true)) {
-                        user.put("firstName", name)
-                        user.put("lastName", surname)
-                        user.put("email", newEmail)
-                        break
-                    }
+        btnSave.isEnabled = false
+        val progress = SweetAlertDialog(this, SweetAlertDialog.PROGRESS_TYPE).apply {
+            titleText = "Guardando cambios..."
+            setCancelable(false)
+            show()
+        }
+
+        val params = mapOf(
+            "id" to userId.toString(),
+            "nombre" to name,
+            "apellido" to surname,
+            "email" to newEmail,
+            "estado" to originalEstado
+        )
+
+        apiClient.postForm(
+            endpoint = "usuarios_modificar.php",
+            params = params,
+            onSuccess = { json ->
+                progress.dismissWithAnimation()
+                btnSave.isEnabled = true
+
+                val ok = json.optBoolean("ok", false)
+                val mensaje = json.optString("mensaje", "Respuesta del servidor.")
+
+                if (!ok) {
+                    showAlert(SweetAlertDialog.ERROR_TYPE, "No se pudo guardar", mensaje)
+                    return@postForm
                 }
 
-                saveUsers(users)
+                actualizarCacheUsuarioLocal(name, surname, newEmail, sincronizado = true)
 
                 SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
                     .setTitleText("Cambios guardados")
-                    .setContentText("Los datos del usuario se actualizaron correctamente.")
+                    .setContentText(mensaje)
                     .setConfirmClickListener {
-                        it.dismiss()
+                        it.dismissWithAnimation()
                         finish()
                     }
                     .show()
+            },
+            onError = { errorMsg ->
+                progress.dismissWithAnimation()
+                btnSave.isEnabled = true
+                guardarCambioLocalPendiente(name, surname, newEmail, "Sin red directa ($errorMsg)")
+            }
+        )
+    }
+
+    private fun guardarCambioLocalPendiente(
+        name: String,
+        surname: String,
+        newEmail: String,
+        motivo: String = "Sin conexión a internet"
+    ) {
+        actualizarCacheUsuarioLocal(name, surname, newEmail, sincronizado = false)
+
+        val payload = JSONObject().apply {
+            put("id", userId)
+            put("nombre", name)
+            put("apellido", surname)
+            put("email", newEmail)
+            put("estado", originalEstado)
+        }.toString()
+
+        dbHelper.encolarOperacion("UPDATE", userId, payload)
+
+        SweetAlertDialog(this, SweetAlertDialog.WARNING_TYPE)
+            .setTitleText("Guardado sin conexión")
+            .setContentText("$motivo. El cambio quedó guardado en SQLite y se sincronizará al reconectar.")
+            .setConfirmClickListener {
+                it.dismissWithAnimation()
+                finish()
+            }
+            .show()
+    }
+
+    private fun actualizarCacheUsuarioLocal(
+        name: String,
+        surname: String,
+        newEmail: String,
+        sincronizado: Boolean
+    ) {
+        val actualizados = dbHelper.obtenerUsuariosLocales().map { u ->
+            if (u.id == userId) {
+                u.copy(
+                    nombre = name,
+                    apellido = surname,
+                    email = newEmail,
+                    sincronizado = sincronizado
+                )
+            } else {
+                u
             }
         }
+        dbHelper.reemplazarUsuariosRemotos(actualizados, respetarPendientes = false)
     }
 
     private fun confirmDelete() {
@@ -178,60 +270,87 @@ class UserEditActivity : AppCompatActivity() {
             .setCancelText("Cancelar")
             .setConfirmText("Eliminar")
             .setConfirmClickListener {
-                it.dismiss()
+                it.dismissWithAnimation()
                 deleteUser()
             }
             .show()
     }
 
     private fun deleteUser() {
-        val users = getUsers()
-        val updatedUsers = JSONArray()
-
-        for (i in 0 until users.length()) {
-            val user = users.getJSONObject(i)
-
-            if (!user.optString("email").equals(originalEmail, true)) {
-                updatedUsers.put(user)
-            }
+        if (!apiClient.tieneConexionRed()) {
+            eliminarLocalPendiente()
+            return
         }
 
-        saveUsers(updatedUsers)
+        btnDelete.isEnabled = false
+        val progress = SweetAlertDialog(this, SweetAlertDialog.PROGRESS_TYPE).apply {
+            titleText = "Eliminando usuario..."
+            setCancelable(false)
+            show()
+        }
 
-        SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
-            .setTitleText("Usuario eliminado")
-            .setContentText("El registro fue eliminado correctamente.")
+        apiClient.postForm(
+            endpoint = "usuarios_eliminar.php",
+            params = mapOf("id" to userId.toString()),
+            onSuccess = { json ->
+                progress.dismissWithAnimation()
+                btnDelete.isEnabled = true
+
+                val ok = json.optBoolean("ok", false)
+                val mensaje = json.optString("mensaje", "Respuesta del servidor.")
+
+                if (!ok) {
+                    showAlert(SweetAlertDialog.ERROR_TYPE, "No se pudo eliminar", mensaje)
+                    return@postForm
+                }
+
+                eliminarDeCacheLocal()
+
+                SweetAlertDialog(this, SweetAlertDialog.SUCCESS_TYPE)
+                    .setTitleText("Usuario eliminado")
+                    .setContentText(mensaje)
+                    .setConfirmClickListener {
+                        it.dismissWithAnimation()
+                        finish()
+                    }
+                    .show()
+            },
+            onError = { errorMsg ->
+                progress.dismissWithAnimation()
+                btnDelete.isEnabled = true
+                eliminarLocalPendiente("Sin red directa ($errorMsg)")
+            }
+        )
+    }
+
+    private fun eliminarLocalPendiente(motivo: String = "Sin conexión a internet") {
+        eliminarDeCacheLocal()
+
+        val payload = JSONObject().apply {
+            put("id", userId)
+        }.toString()
+
+        dbHelper.encolarOperacion("DELETE", userId, payload)
+
+        SweetAlertDialog(this, SweetAlertDialog.WARNING_TYPE)
+            .setTitleText("Eliminado localmente")
+            .setContentText("$motivo. Se eliminará del servidor cuando vuelva la conexión.")
             .setConfirmClickListener {
-                it.dismiss()
+                it.dismissWithAnimation()
                 finish()
             }
             .show()
     }
 
+    private fun eliminarDeCacheLocal() {
+        val restantes = dbHelper.obtenerUsuariosLocales().filterNot { it.id == userId }
+        dbHelper.reemplazarUsuariosRemotos(restantes, respetarPendientes = false)
+    }
+
     private fun emailAlreadyUsed(value: String): Boolean {
-        val users = getUsers()
-
-        for (i in 0 until users.length()) {
-            val user = users.getJSONObject(i)
-            val savedEmail = user.optString("email")
-
-            if (savedEmail.equals(value, true) && !savedEmail.equals(originalEmail, true)) {
-                return true
-            }
+        return dbHelper.obtenerUsuariosLocales().any { saved ->
+            saved.id != userId && saved.email.equals(value, ignoreCase = true)
         }
-        return false
-    }
-
-    private fun getUsers(): JSONArray {
-        val preferences = getSharedPreferences(preferencesName, MODE_PRIVATE)
-        return JSONArray(preferences.getString(usersKey, "[]"))
-    }
-
-    private fun saveUsers(users: JSONArray) {
-        getSharedPreferences(preferencesName, MODE_PRIVATE)
-            .edit()
-            .putString(usersKey, users.toString())
-            .apply()
     }
 
     private fun showAlert(type: Int, title: String, message: String) {
